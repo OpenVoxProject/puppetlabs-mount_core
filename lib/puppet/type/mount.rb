@@ -76,6 +76,10 @@ Puppet::Type.newtype(:mount, self_refresh: true) do
       current_value = retrieve
       provider.unmount if provider.mounted?
       provider.destroy unless current_value == :ghost
+      # Not refresh: Transaction::EventManager never queues a self-refresh
+      # event for a resource that's being deleted, so daemon_reload would
+      # otherwise never get a chance to run for a removed entry.
+      provider.daemon_reload if resource[:daemon_reload] == :true
     end
 
     #  IS        -> SHOULD     In Sync  Action
@@ -284,7 +288,33 @@ Puppet::Type.newtype(:mount, self_refresh: true) do
     end
   end
 
+  newparam(:daemon_reload) do
+    desc "Whether to run `systemctl daemon-reload` after this mount's fstab
+        entry changes, on systems that have systemd. systemd generates its
+        own `.mount`/`.automount` units from `/etc/fstab`, but only
+        regenerates them at boot or on an explicit `daemon-reload` -- not
+        when Puppet rewrites the file. Without this, systemd can later
+        re-establish the mount (an automount idle-timeout, a dependent
+        service restart, or anything else that acts on the mount unit
+        directly) using its own stale, previously-generated unit, silently
+        reverting the change. Has no effect on platforms without systemd."
+
+    newvalues(:true, :false)
+    defaultto :false
+  end
+
   def refresh
+    # Reload before remounting, not after: :options/:device/:fstype are
+    # sourced from /etc/fstab's own text (already rewritten by the time
+    # refresh runs), not from live kernel state. So if remount then fails,
+    # a later run finds fstab already matching the desired value, with no
+    # out-of-sync property left to trigger another refresh -- there's no
+    # second chance to reload systemd once this one is missed. Reloading
+    # first means systemd's cache is corrected either way, so the next
+    # thing that re-establishes the mount (an automount trigger, a
+    # dependent service, a retry after whatever made remount fail) picks
+    # up the right config even though this run's own remount didn't.
+    provider.daemon_reload if self[:daemon_reload] == :true
     # Only remount if we're supposed to be mounted.
     provider.remount if should(:fstype) != 'swap' && provider.mounted?
   end

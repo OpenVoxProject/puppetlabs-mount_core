@@ -154,4 +154,67 @@ describe 'mount provider (integration)', unless: Puppet.features.microsoft_windo
       expect(check_fstab(true)).to eq('/dev/disk1s1')
     end
   end
+
+  describe 'daemon_reload' do
+    before :each do
+      allow(Puppet::FileSystem).to receive(:exist?).and_call_original
+      allow(Puppet::FileSystem).to receive(:exist?).with('/run/systemd/system').and_return(true)
+    end
+
+    it 'does not reload systemd for an ensure-only transition that leaves fstab fields unchanged' do
+      @mounted = false
+      create_fake_fstab(true)
+      @desired_options = @current_options
+
+      expect_any_instance_of(Puppet::Type::Mount::ProviderParsed).not_to receive(:systemctl)
+
+      run_in_catalog(ensure: :mounted, options: @current_options, daemon_reload: true)
+    end
+
+    it 'reloads systemd when a persisted fstab field actually changes' do
+      @mounted = true
+      create_fake_fstab(true)
+      @desired_options = 'journaled'
+
+      expect_any_instance_of(Puppet::Type::Mount::ProviderParsed).to receive(:systemctl).with('daemon-reload')
+
+      run_in_catalog(ensure: :mounted, options: 'journaled', daemon_reload: true)
+    end
+
+    it 'reloads systemd when a new fstab entry is created' do
+      @mounted = false
+      create_fake_fstab(false)
+      @desired_options = 'local'
+
+      expect_any_instance_of(Puppet::Type::Mount::ProviderParsed).to receive(:systemctl).with('daemon-reload')
+
+      run_in_catalog(ensure: :mounted, options: 'local', daemon_reload: true)
+    end
+
+    it 'reloads systemd when an fstab entry is removed' do
+      @mounted = true
+      create_fake_fstab(true)
+
+      expect_any_instance_of(Puppet::Type::Mount::ProviderParsed).to receive(:systemctl).with('daemon-reload')
+
+      run_in_catalog(ensure: :absent, daemon_reload: true)
+    end
+
+    it "does not let one transaction's field change leak into a later, unrelated transaction" do
+      # @fstab_field_changed lives on the provider instance, not the
+      # class, so a later transaction's own (fresh) provider instance
+      # should never see a prior transaction's change -- guards against
+      # a future regression where provider instances end up cached or
+      # reused across catalog applications.
+      @mounted = true
+      create_fake_fstab(true)
+      @desired_options = 'journaled'
+      allow_any_instance_of(Puppet::Type::Mount::ProviderParsed).to receive(:systemctl)
+      run_in_catalog(ensure: :mounted, options: 'journaled', daemon_reload: true)
+
+      @mounted = false
+      expect_any_instance_of(Puppet::Type::Mount::ProviderParsed).not_to receive(:systemctl)
+      run_in_catalog(ensure: :mounted, options: 'journaled', daemon_reload: true)
+    end
+  end
 end

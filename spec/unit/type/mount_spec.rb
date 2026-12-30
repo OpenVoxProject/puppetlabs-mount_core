@@ -20,6 +20,8 @@ describe Puppet::Type.type(:mount), unless: Puppet.features.microsoft_windows? d
 
       def umount; end
 
+      def daemon_reload; end
+
       def mounted?
         [:mounted, :ghost].include?(get(:ensure))
       end
@@ -53,7 +55,7 @@ describe Puppet::Type.type(:mount), unless: Puppet.features.microsoft_windows? d
   end
 
   describe 'when validating attributes' do
-    [:name, :remounts, :provider].each do |param|
+    [:name, :remounts, :daemon_reload, :provider].each do |param|
       it "has a #{param} parameter" do
         expect(described_class.attrtype(param)).to eq(:param)
       end
@@ -325,6 +327,20 @@ describe Puppet::Type.type(:mount), unless: Puppet.features.microsoft_windows? d
         expect(resource[:atboot]).to eq(:no)
       end
     end
+
+    describe 'for daemon_reload' do
+      it 'defaults to false' do
+        expect(described_class.new(name: '/foo')[:daemon_reload]).to eq(:false)
+      end
+
+      it 'allows true' do
+        expect(described_class.new(name: '/foo', daemon_reload: true)[:daemon_reload]).to eq(:true)
+      end
+
+      it 'does not allow other values' do
+        expect { described_class.new(name: '/foo', daemon_reload: 'maybe') }.to raise_error Puppet::Error, %r{Invalid value}
+      end
+    end
   end
 
   describe 'when changing the host' do
@@ -466,49 +482,72 @@ describe Puppet::Type.type(:mount), unless: Puppet.features.microsoft_windows? d
   end
 
   describe 'when responding to refresh' do
-    pending '2.6.x specifies slightly different behavior and the desired behavior needs to be clarified and revisited.  See ticket #4904' do
-      it 'remounts if it is supposed to be mounted' do
-        resource[:ensure] = 'mounted'
-        expect(provider).to receive(:remount)
+    # refresh decides based on the mount's actual current state (is it
+    # mounted right now?), not on the desired :ensure value -- a resource
+    # that's currently mounted gets remounted on refresh no matter what
+    # it's supposed to converge to. The old pending examples here (since
+    # the module's original 2.6.x-era import) assumed refresh consulted
+    # should(:ensure) instead, which hasn't matched this method for a
+    # decade; replaced with examples for the actual behavior.
+    it 'remounts if it is currently mounted' do
+      provider.property_hash[:ensure] = :mounted
+      expect(provider).to receive(:remount)
 
-        resource.refresh
-      end
+      resource.refresh
+    end
 
-      it 'does not remount if it is supposed to be present' do
-        resource[:ensure] = 'present'
-        expect(provider).not_to receive(:remount)
+    it 'remounts if it is currently a ghost mount' do
+      provider.property_hash[:ensure] = :ghost
+      expect(provider).to receive(:remount)
 
-        resource.refresh
-      end
+      resource.refresh
+    end
 
-      it 'does not remount if it is supposed to be absent' do
-        resource[:ensure] = 'absent'
-        expect(provider).not_to receive(:remount)
+    it 'does not remount if it is not currently mounted' do
+      provider.property_hash[:ensure] = :absent
+      expect(provider).not_to receive(:remount)
 
-        resource.refresh
-      end
+      resource.refresh
+    end
 
-      it 'does not remount if it is supposed to be defined' do
-        resource[:ensure] = 'defined'
-        expect(provider).not_to receive(:remount)
+    it 'does not remount swap filesystems even if currently mounted' do
+      provider.property_hash[:ensure] = :mounted
+      resource[:fstype] = 'swap'
+      expect(provider).not_to receive(:remount)
 
-        resource.refresh
-      end
+      resource.refresh
+    end
 
-      it 'does not remount if it is supposed to be unmounted' do
-        resource[:ensure] = 'unmounted'
-        expect(provider).not_to receive(:remount)
+    it 'does not reload systemd by default' do
+      provider.property_hash[:ensure] = :mounted
+      allow(provider).to receive(:remount)
+      expect(provider).not_to receive(:daemon_reload)
 
-        resource.refresh
-      end
+      resource.refresh
+    end
 
-      it 'does not remount swap filesystems' do
-        resource[:ensure] = 'mounted'
-        resource[:fstype] = 'swap'
-        expect(provider).not_to receive(:remount)
+    it 'reloads systemd before remounting when daemon_reload is true' do
+      resource[:daemon_reload] = 'true'
+      provider.property_hash[:ensure] = :mounted
+      expect(provider).to receive(:daemon_reload).ordered
+      expect(provider).to receive(:remount).ordered
 
-        resource.refresh
-      end
+      resource.refresh
+    end
+
+    it 'still reloads systemd even if the subsequent remount raises' do
+      # :options/:device/:fstype are sourced from fstab's own text, which
+      # is already rewritten by the time refresh runs -- so if remount
+      # fails here, a later run finds fstab already matching the desired
+      # value and never calls refresh again. Reloading has to happen
+      # regardless of whether remount goes on to succeed, since this is
+      # the only chance it gets.
+      resource[:daemon_reload] = 'true'
+      provider.property_hash[:ensure] = :mounted
+      expect(provider).to receive(:daemon_reload).ordered
+      expect(provider).to receive(:remount).ordered.and_raise(Puppet::Error, 'remount failed')
+
+      expect { resource.refresh }.to raise_error(Puppet::Error, 'remount failed')
     end
   end
 

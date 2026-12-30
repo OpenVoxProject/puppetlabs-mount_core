@@ -19,6 +19,10 @@ Puppet::Type.type(:mount).provide(
   @doc = 'Manages filesystem mounts'
 
   commands mountcmd: 'mount', umount: 'umount'
+  # optional_commands, not commands -- commands would make this provider
+  # (the default on every platform) unsuitable wherever systemctl isn't
+  # present, instead of simply not offering the daemon_reload parameter.
+  optional_commands systemctl: 'systemctl'
 
   @fields = case Facter.value('os.family')
             when 'Solaris'
@@ -302,9 +306,36 @@ Puppet::Type.type(:mount).provide(
     instances
   end
 
+  # ParsedFile's generated per-field setters (device=, fstype=, options=,
+  # etc.) and #create/#destroy all call this -- a precise, per-resource
+  # signal that this mount's own persisted fstab fields (or its entry's
+  # existence) actually changed. #flush itself isn't precise enough:
+  # Transaction::ResourceHarness calls it whenever *any* property synced,
+  # including an ensure-only transition (e.g. :unmounted -> :mounted on
+  # an entry that's already present) that touches no fstab field at all.
+  # And tracking at the target/file level (e.g. ParsedFile's own
+  # flush_target) isn't precise enough either: in a transaction with
+  # several mounts sharing one fstab, that would flag this resource as
+  # "changed" just because some *other* mount's line was rewritten.
+  def mark_target_modified
+    @fstab_field_changed = true
+    super
+  end
+
   def flush
     needs_mount = @property_hash.delete(:needs_mount)
     super
     mount if needs_mount
+  end
+
+  # Tell systemd to re-read /etc/fstab, so its generated .mount/.automount
+  # units stop pointing at whatever this mount's options used to be. A
+  # no-op anywhere systemd isn't present (e.g. AIX, Solaris, the BSDs),
+  # and anywhere this resource's own fstab entry didn't actually change.
+  def daemon_reload
+    return unless @fstab_field_changed
+    return unless Puppet::FileSystem.exist?('/run/systemd/system')
+
+    systemctl('daemon-reload')
   end
 end

@@ -385,4 +385,48 @@ FSTAB
       end
     end
   end
+
+  describe '#daemon_reload' do
+    let :resource do
+      Puppet::Type.type(:mount).new(name: '/mnt/pa9015', provider: described_class.name)
+    end
+
+    let :provider do
+      described_class.new(resource)
+    end
+
+    # #mark_target_modified is what ParsedFile's generated field setters
+    # (and #create/#destroy) call when this resource's own persisted
+    # fstab fields actually change, so setting the flag here stands in
+    # for that without needing to drive real property syncing.
+    context "when this resource's fstab entry changed" do
+      before :each do
+        provider.instance_variable_set(:@fstab_field_changed, true)
+      end
+
+      it 'runs systemctl daemon-reload when systemd is present' do
+        allow(Puppet::FileSystem).to receive(:exist?).and_call_original
+        allow(Puppet::FileSystem).to receive(:exist?).with('/run/systemd/system').and_return(true)
+        expect(provider).to receive(:systemctl).with('daemon-reload')
+
+        provider.daemon_reload
+      end
+
+      it 'does nothing without systemd' do
+        allow(Puppet::FileSystem).to receive(:exist?).and_call_original
+        allow(Puppet::FileSystem).to receive(:exist?).with('/run/systemd/system').and_return(false)
+        expect(provider).not_to receive(:systemctl)
+
+        provider.daemon_reload
+      end
+    end
+
+    it "does nothing if this resource's fstab entry never changed, even with systemd present" do
+      allow(Puppet::FileSystem).to receive(:exist?).and_call_original
+      allow(Puppet::FileSystem).to receive(:exist?).with('/run/systemd/system').and_return(true)
+      expect(provider).not_to receive(:systemctl)
+
+      provider.daemon_reload
+    end
+  end
 end
